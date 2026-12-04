@@ -69,11 +69,11 @@ private:
     ov::SoPtr<ov::ICompiledModel> m_lm_head;
 };
 
-// Validates each dispatch, then splits every subsequence, and every decode
-// batch, into chunks over the variants, largest first, and runs the LM head on
-// the sampled rows. Chunks fix only the token count: the cache is addressed
-// through the caller's block tables, so nothing is padded. A model without
-// variants runs each dispatch 1:1.
+// Validates each dispatch, then cuts its flat token axis into chunks over the
+// variants (pa::plan_chunks), largest first; a chunk can hold rows of several
+// subsequences. Variants fix only the token count and address the cache
+// through the block tables, so nothing is padded. The LM head runs on the
+// sampled rows. A model without variants runs each dispatch 1:1.
 class PAInferRequest final : public ov::ISyncInferRequest {
 public:
     PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
@@ -100,8 +100,8 @@ private:
     pa::Dispatch parse_dispatch() const;
     void log_dispatch_io(bool outputs) const;
 
-    void infer_chunked(const pa::Dispatch& d);
-    void run_chunk(ChunkRequest& chunk, const pa::Dispatch& d, int64_t global_start, int64_t n_chunk_tokens);
+    void infer_chunked(const pa::Dispatch& d, const std::vector<pa::Chunk>& chunks);
+    void run_chunk(ChunkRequest& chunk, const pa::Dispatch& d, const pa::Chunk& c);
 
     ov::SoPtr<ov::IAsyncInferRequest> m_inner_request;
 
@@ -109,6 +109,7 @@ private:
 
     // Largest first. The caller's tensors stay in m_inner_request.
     std::map<std::size_t, ChunkRequest, std::greater<std::size_t>> m_chunk_requests;
+    std::vector<std::size_t> m_chunk_sizes;
     ov::SoPtr<ov::IAsyncInferRequest> m_lm_head_request;
 
     // The chunked path's sampled rows and their logits, served by get_tensor().

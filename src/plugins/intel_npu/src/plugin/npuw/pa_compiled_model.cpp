@@ -181,6 +181,15 @@ bool pa_settings_alike(const std::shared_ptr<ov::Model>& model) {
     return true;
 }
 
+// The plan as the verbose log prints it, e.g. "1024+128+dyn:86".
+std::string plan_str(const std::vector<ov::npuw::pa::Chunk>& chunks) {
+    std::ostringstream os;
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        os << (i ? "+" : "") << (chunks[i].dynamic() ? "dyn:" : "") << chunks[i].tokens;
+    }
+    return os.str();
+}
+
 std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov::Model>& base_model,
                                                        std::size_t chunk_size) {
     auto derived = base_model->clone();
@@ -516,6 +525,7 @@ ov::npuw::PAInferRequest::PAInferRequest(const std::shared_ptr<const ov::ICompil
         }
         chunk.hidden = compiled->outputs().front();
         m_chunk_requests.emplace(chunk_size, std::move(chunk));
+        m_chunk_sizes.push_back(chunk_size);
     }
     if (!m_chunk_requests.empty()) {
         m_lm_head_request = lm_head->create_infer_request();
@@ -559,10 +569,7 @@ ov::npuw::pa::Dispatch ov::npuw::PAInferRequest::parse_dispatch() const {
     return d;
 }
 
-void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
-                                         const pa::Dispatch& d,
-                                         int64_t global_start,
-                                         int64_t n_chunk_tokens) {
+void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk, const pa::Dispatch& d, const pa::Chunk& c) {
     const auto set = [&](const char* name, const ov::SoPtr<ov::ITensor>& tensor) {
         auto it = chunk.inputs.find(name);
         OPENVINO_ASSERT(it != chunk.inputs.end(), "PA chunk model has no '", name, "' input");
@@ -581,35 +588,22 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
     for (const char* name : kTokenInputs) {
         const auto port = chunk.inputs.find(name);
         if (port != chunk.inputs.end()) {
-            const auto view = slice(name, global_start, n_chunk_tokens);
+            const auto view = slice(name, c.begin, c.tokens);
             set(name,
                 ov::get_tensor_impl(ov::Tensor(view->get_element_type(), port->second.get_shape(), view->data())));
         }
     }
 
-    // The chunk is a dispatch of its own. Its tokens may be a part of one
-    // subsequence (a prefill) or several whole ones (a decode batch): each
-    // comes past its tokens before the chunk, with its block table.
-    const auto& sub = d.subsequence_begins;
-    const auto first = static_cast<int32_t>(global_start);
-    const auto last = static_cast<int32_t>(global_start + n_chunk_tokens);
-    const auto seq = std::upper_bound(sub.begin(), sub.end(), first) - sub.begin() - 1;
-    const auto blocks_begin = d.block_indices_begins[seq];
-    std::vector<int32_t> past_lens;
-    std::vector<int32_t> subsequence_begins = {0};
-    std::vector<int32_t> block_indices_begins = {0};
-    auto seq_end = seq;
-    for (; sub[seq_end] < last; ++seq_end) {
-        past_lens.push_back(d.past_lens[seq_end] + std::max(first - sub[seq_end], 0));
-        subsequence_begins.push_back(std::min(sub[seq_end + 1], last) - first);
-        block_indices_begins.push_back(d.block_indices_begins[seq_end + 1] - blocks_begin);
-    }
-    set("past_lens", make_vec_tensor(past_lens));
-    set("subsequence_begins", make_vec_tensor(subsequence_begins));
-    set("block_indices", slice("block_indices", blocks_begin, block_indices_begins.back()));
-    set("block_indices_begins", make_vec_tensor(block_indices_begins));
+    // The chunk is a dispatch of its own: each subsequence it touches comes
+    // past its rows sent before, with its block table.
+    const auto controls = pa::chunk_controls(d, c);
+    const auto n_seqs = static_cast<int64_t>(controls.past_lens.size());
+    set("past_lens", make_vec_tensor(controls.past_lens));
+    set("subsequence_begins", make_vec_tensor(controls.subsequence_begins));
+    set("block_indices", make_vec_tensor(controls.block_indices));
+    set("block_indices_begins", make_vec_tensor(controls.block_indices_begins));
     if (m_inputs_by_name.count("score_aggregation_window") > 0) {
-        set("score_aggregation_window", slice("score_aggregation_window", seq, seq_end - seq));
+        set("score_aggregation_window", slice("score_aggregation_window", controls.first_sequence, n_seqs));
     }
 
     set("max_context_len", inner("max_context_len"));
@@ -628,15 +622,14 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
     const auto row_bytes = m_sampled_hidden->get_element_type().size() * m_sampled_hidden->get_shape().back();
     const auto* src = static_cast<const uint8_t*>(out->data());
     auto* dst = static_cast<uint8_t*>(m_sampled_hidden->data());
-    for (std::size_t i = 0; i < d.sampled_tokens_indices.size(); ++i) {
-        const auto g = d.sampled_tokens_indices[i];
-        if (g >= global_start && g < global_start + n_chunk_tokens) {
-            std::memcpy(dst + i * row_bytes, src + (g - global_start) * row_bytes, row_bytes);
-        }
+    for (std::size_t j = 0; j < controls.logits_rows.size(); ++j) {
+        std::memcpy(dst + controls.logits_rows[j] * row_bytes,
+                    src + controls.sampled_tokens_indices[j] * row_bytes,
+                    row_bytes);
     }
 }
 
-void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
+void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d, const std::vector<pa::Chunk>& chunks) {
     const auto rows = d.sampled_tokens_indices.size();
     const auto sized = [&](const ov::Output<const ov::Node>& port) {
         const auto& shape = port.get_partial_shape();
@@ -649,39 +642,13 @@ void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
     m_sampled_hidden = sized(lm_head->inputs().front());
     m_chunked_logits = sized(lm_head->outputs().front());
 
-    const bool verbose = ov::npuw::get_log_level() >= ov::npuw::LogLevel::Verbose;
-    std::ostringstream plan;
-
-    const auto& sub = d.subsequence_begins;
-    const auto is_decode = [&](int64_t seq) {
-        return sub[seq + 1] - sub[seq] == 1;
-    };
-    for (int64_t s = 0, end = 0; s < d.sequences(); s = end) {
-        // A sequence, or a decode batch: one-token sequences in a row.
-        end = s + 1;
-        while (is_decode(s) && end < d.sequences() && is_decode(end)) {
-            ++end;
-        }
-        const auto seq_len = sub[end] - sub[s];
-        int64_t off = 0;
-        if (verbose) {
-            plan << (s ? "; " : "") << "seq" << s << "=";
-        }
-        while (off < seq_len) {
-            const auto remaining = seq_len - off;
-            // The largest variant that fits, down to the 1-token one.
-            const auto it = m_chunk_requests.lower_bound(static_cast<std::size_t>(remaining));
-            NPUW_ASSERT(it != m_chunk_requests.end());
-            const auto n = static_cast<int64_t>(it->first);
-            if (verbose) {
-                plan << (off ? "+" : "") << n;
-            }
-            run_chunk(it->second, d, sub[s] + off, n);
-            off += n;
-        }
-    }
-    if (verbose) {
-        LOG_VERB("PA dispatch #" << m_dispatch_idx << ": chunked " << plan.str());
+    // Equal to one infer: chunks run in row order, so a subsequence's earlier
+    // rows are cached before its later rows attend to them, and no subsequence
+    // reads a block another one writes in this dispatch (GenAI forks blocks
+    // copy-on-write and caches only computed prefixes).
+    for (const auto& c : chunks) {
+        NPUW_ASSERT(!c.dynamic());
+        run_chunk(m_chunk_requests.at(c.chunk_size), d, c);
     }
     // One row at a time, as the LM head takes one.
     for (std::size_t row = 0; row < rows; ++row) {
@@ -717,7 +684,10 @@ void ov::npuw::PAInferRequest::infer() {
                              << dispatch.tokens() << " token(s), " << dispatch.sampled_tokens_indices.size()
                              << " sampled");
     if (!m_chunk_requests.empty()) {
-        infer_chunked(dispatch);
+        // No dynamic tail: the plan fills the rest down to the 1-token variant.
+        const auto chunks = pa::plan_chunks(dispatch, m_chunk_sizes);
+        LOG_VERB("PA dispatch #" << m_dispatch_idx << ": chunked " << plan_str(chunks));
+        infer_chunked(dispatch, chunks);
         m_serve_chunked_logits = true;
     } else {
         m_serve_chunked_logits = false;
