@@ -64,24 +64,18 @@ std::vector<ov::npuw::pa::ChunkRun> ov::npuw::pa::plan_chunks(const Dispatch& d,
     std::sort(sizes.begin(), sizes.end(), std::greater<std::size_t>());
     OPENVINO_ASSERT(!sizes.empty() && sizes.back() == 1u, "PA: no variant takes one token");
 
-    const auto& sub = d.subsequence_begins;
-    const auto is_decode = [&](int64_t s) {
-        return sub[s + 1] - sub[s] == 1;
-    };
+    // The flat token axis is cut regardless of subsequence boundaries: a chunk
+    // may end one subsequence's prefill and start the next, or hold many decodes.
+    // Chunks run in token order, so a subsequence's earlier rows are in the cache
+    // before its later rows attend to them.
     std::vector<ChunkRun> runs;
-    for (int64_t s = 0, end = 0; s < d.sequences(); s = end) {
-        end = s + 1;
-        while (is_decode(s) && end < d.sequences() && is_decode(end)) {
-            ++end;
-        }
-        for (int64_t first = sub[s]; first < sub[end];) {
-            const auto remaining = static_cast<std::size_t>(sub[end] - first);
-            const auto size = *std::find_if(sizes.begin(), sizes.end(), [&](std::size_t n) {
-                return n <= remaining;
-            });
-            runs.push_back({first, size});
-            first += static_cast<int64_t>(size);
-        }
+    for (int64_t first = 0; first < d.tokens();) {
+        const auto remaining = static_cast<std::size_t>(d.tokens() - first);
+        const auto size = *std::find_if(sizes.begin(), sizes.end(), [&](std::size_t n) {
+            return n <= remaining;
+        });
+        runs.push_back({first, size});
+        first += static_cast<int64_t>(size);
     }
     return runs;
 }

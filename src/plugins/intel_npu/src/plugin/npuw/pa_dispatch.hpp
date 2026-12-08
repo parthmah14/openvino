@@ -42,9 +42,9 @@ struct ChunkRun {
     std::size_t size = 0;
 };
 
-// How the variants serve a dispatch, in token order. A subsequence, or a decode
-// batch of one-token subsequences in a row, goes through the largest variants
-// that fit, down to the smallest, which must take one token.
+// How the variants serve a dispatch, in token order. The tokens of all the
+// subsequences go through the largest variants that fit, down to the smallest,
+// which must take one token; a run may span several subsequences.
 std::vector<ChunkRun> plan_chunks(const Dispatch& dispatch, const std::vector<std::size_t>& chunk_sizes);
 
 }  // namespace ov::npuw::pa

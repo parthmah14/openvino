@@ -212,9 +212,11 @@ TEST(PAChunkPlan, PrefillEndsWithTheSmallerVariants) {
     EXPECT_EQ(runs_of({1036}), (Runs{{0, 1024}, {1024, 8}, {1032, 4}}));
 }
 
-// A prefill splits the decode batches around it, which run apart.
-TEST(PAChunkPlan, PrefillAndDecodeBatchesRunApart) {
-    EXPECT_EQ(runs_of({1, 1, 5, 1}), (Runs{{0, 1}, {1, 1}, {2, 4}, {6, 1}, {7, 1}}));
+// Runs span subsequences: prefills and decodes share them.
+TEST(PAChunkPlan, RunsSpanSubsequences) {
+    EXPECT_EQ(runs_of({1, 1, 5, 1}), (Runs{{0, 8}}));
+    EXPECT_EQ(runs_of({100, 100, 60}), (Runs{{0, 128}, {128, 128}, {256, 4}}));
+    EXPECT_EQ(runs_of({3, 2}), (Runs{{0, 4}, {4, 1}}));
 }
 
 TEST(PAChunkPlan, NoTokensNoRuns) {
